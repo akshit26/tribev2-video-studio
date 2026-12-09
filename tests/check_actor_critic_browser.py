@@ -57,7 +57,38 @@ with sync_playwright() as p:
     page.set_viewport_size(dict(width=390,height=844))
     assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
     assert page.locator('#finalScript').evaluate('(e)=>e.clientHeight>=e.scrollHeight-3')
+    # The current failure is prominent; feedback on the earlier draft is
+    # collapsed and must never be presented as proven edits to this version.
+    saved.clear()
+    state['brief'].update(content_duration='mid',duration=60)
+    state['result']=copy.deepcopy(result)
+    state['result'].update(approved=False,target_met=False)
+    state['result']['mechanical_critique']={'no_fluff':['Delete the repeated phrase.']}
+    state['result']['best']['assessment']['blockers']=['Expected 140-170 spoken words; found 45.']
+    page.reload()
+    page.wait_for_function("document.getElementById('score').textContent.includes('Expected 140-170')")
+    assert 'Target 140-170 words' in page.locator('#scriptTiming').inner_text()
+    assert 'Too short' in page.locator('#scriptTiming').inner_text()
+    assert 'Draft needs changes' in page.locator('#score').inner_text()
+    assert 'Delete the repeated phrase' not in page.locator('#score').inner_text()
+    assert not page.locator('#initialDraftFeedback p').first.is_visible()
+    page.locator('#initialDraftFeedback summary').click()
+    assert page.locator('#initialDraftFeedback p').first.is_visible()
+    assert 'not final checks' in page.locator('#initialDraftFeedback').inner_text()
+    assert page.locator('#copyScript').is_disabled()
+    assert not page.locator('#textExport').is_visible()
+    assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
+    state['result']['best']['assessment']['blockers']=['Actor-critic stage unavailable: Output allowance exhausted.']
+    for metadata in ({'kind':'output_limit','stage':'editor','message':'Output allowance exhausted.'},None):
+        state['result']['generation_error']=metadata
+        page.reload()
+        page.wait_for_function("document.getElementById('score').textContent.includes('Generation interrupted')")
+        assert 'Needs revision: Actor-critic' not in page.locator('#score').inner_text()
+        assert 'Retry generation' in page.locator('#score').inner_text()
+        assert page.locator('#copyScript').is_disabled()
+        assert not page.locator('#textExport').is_visible()
     assert not errors,errors
     print(json.dumps(dict(three_hooks=True,body_preserved=True,opening_visual_preserved=True,
-                          manual_body_preserved=True,saved_variant_restored=True,auto_expanding=True,mobile_overflow=False,browser_errors=errors)))
+                          manual_body_preserved=True,saved_variant_restored=True,auto_expanding=True,
+                          duration_failure_prominent=True,initial_feedback_collapsed=True,mobile_overflow=False,browser_errors=errors)))
     browser.close()

@@ -49,8 +49,9 @@ def review_video(video, output, progress):
         if hashlib.sha256(Path(video).read_bytes()).hexdigest()!=fingerprint:
             raise ValueError('Recording changed during cognitive review. Analyze the current recording again.')
         report.update(unified)
+        report['model']=unified['cognitive'].get('model',DEFAULT_COGNITIVE_MODEL)
         report['dashboard']['status']='Audit generated' if unified['audit']['triggered'] else 'Review ready'
-        report['processing']['warnings']=[unified['pacing']['note']]+unified.get('evidence_warnings',[])
+        report['processing']['warnings']=list(dict.fromkeys([unified['pacing']['note']]+unified.get('evidence_warnings',[])))
     except Exception as exc:
         report['cognitive_status']='unavailable'
         report['processing']['warnings'].append('Unified cognitive review unavailable: '+type(exc).__name__+'. No score was assigned.')

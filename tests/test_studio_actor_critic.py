@@ -1,12 +1,29 @@
 import copy,json,unittest
 from unittest.mock import Mock,patch
 import studio_script_writer as writer
-from studio_editor import validate_editor_output,compose_script
+from studio_editor import validate_editor_output,compose_script,edit_script_and_hooks
 from studio_persona_lookup import retrieve_personas,index
 from actor_critic_fixtures import BODY,HOOKS,EDIT,CRITIQUE,SCRIPT
 
 
 class ActorCriticTests(unittest.TestCase):
+    def test_cutoff_is_a_generation_failure_not_a_script_length_check(self):
+        from studio_script_hf import OutputLimitError
+        result,_,_,_=self.run_pipeline([{'final_script':SCRIPT},CRITIQUE,OutputLimitError('Output allowance exhausted')])
+        self.assertFalse(result['approved'])
+        self.assertEqual(result['generation_error']['stage'],'editor')
+        self.assertEqual(result['generation_error']['kind'],'output_limit')
+        self.assertEqual(result['stop_reason'],'generation_incomplete')
+        self.assertEqual(result['final_script'],SCRIPT)
+
+    def test_locked_editor_has_only_the_selected_hook_schema(self):
+        brief=self.brief(content_duration='mid')
+        locked=writer.stage_system_prompt(brief,'Editor and A/B hooks',{'spoken':'My keys are ready. My hair has other plans.'})
+        self.assertIn('Return only {"script_body"',locked)
+        self.assertNotIn('"hooks":[',locked)
+        self.assertIn('140-170',locked)
+        self.assertIn('"hooks":[',writer.stage_system_prompt(brief,'Editor and A/B hooks'))
+
     def brief(self,**changes):
         values=dict(topic='Reusable shower hair catcher',facts='Silicone insert sits over the shower drain and catches loose hair. Lift it, remove collected hair, rinse and reuse.',
                     content_duration='short',language='English',writer_backend='fast',content_mode='ugc')
@@ -38,6 +55,41 @@ class ActorCriticTests(unittest.TestCase):
         self.assertEqual(complete.call_count,3)
         self.assertIn('Trim the opening',complete.call_args.args[0])
         self.assertIn('bland hook',complete.call_args.args[0])
+
+    def test_editor_gets_duration_specific_system_and_shared_body_budget(self):
+        for kind,total,body,seconds in [('short',[35,60],[34,49],30),('mid',[140,170],[139,159],60),
+                                        ('long',[1500,1800],[1499,1789],600)]:
+            with self.subTest(kind=kind):
+                brief=self.brief(content_duration=kind)
+                complete=Mock(return_value=copy.deepcopy(EDIT))
+                edit_script_and_hooks(SCRIPT,CRITIQUE,brief,complete)
+                prompt=complete.call_args.args[0]
+                data=json.loads(prompt[prompt.index('{"brief":'):])
+                self.assertEqual(data['word_budget']['total_spoken_words'],total)
+                self.assertEqual(data['word_budget']['body_spoken_words'],body)
+                self.assertEqual(data['word_budget']['requested_seconds'],seconds)
+                system=writer.stage_system_prompt(brief,'Editor and A/B hooks')
+                self.assertIn(f'{total[0]}-{total[1]} words',system)
+                if kind!='short':self.assertNotIn('35-60',system)
+
+    def test_locked_60_second_hook_is_counted_without_rewriting_it(self):
+        hook={'spoken':'My dry hair is furious every single morning.'}
+        complete=Mock(return_value={'script_body':BODY})
+        _,hooks=edit_script_and_hooks(SCRIPT,CRITIQUE,self.brief(content_duration='mid'),complete,selected_hook=hook)
+        prompt=complete.call_args.args[0]
+        data=json.loads(prompt[prompt.index('{"brief":'):].split('\nLOCKED_HOOK:',1)[0])
+        self.assertEqual(data['word_budget']['hook_spoken_words'],[8,8])
+        self.assertEqual(data['word_budget']['body_spoken_words'],[132,162])
+        self.assertEqual(hooks[0]['text'],hook['spoken'])
+
+    def test_shortened_60_second_edit_remains_blocked(self):
+        complete=Mock(side_effect=copy.deepcopy([{'final_script':SCRIPT},CRITIQUE,EDIT]))
+        result=writer.write_final_script({'brief':self.brief(content_duration='mid')},complete,lambda *a:None,lambda *a:None)
+        self.assertFalse(result['approved'])
+        self.assertIn('Expected 140-170 spoken words',' '.join(result['best']['assessment']['blockers']))
+        self.assertEqual(complete.call_count,3)
+        critic_data=json.loads(complete.call_args_list[1].args[0].split('\n',1)[1])
+        self.assertEqual(critic_data['required_spoken_words'],[140,170])
 
     def test_failure_retains_completed_draft_without_extra_calls(self):
         for responses,calls in [([{'final_script':SCRIPT},RuntimeError('Critic offline')],2),

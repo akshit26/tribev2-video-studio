@@ -48,6 +48,20 @@ with sync_playwright() as p:
     page.evaluate('([report,id])=>window.renderCreative(report,id)',[report,SID])
     assert '128.5 WPM' in page.locator('#remoteReview').inner_text()
     assert 'Cognitive simulation is unavailable' in page.locator('#remoteReview').inner_text()
+    report['pacing']['available']=False
+    report['pacing']['audio_observations']={'available':True,'note':'Measured decoded sound.',
+        'sources':[{'text':'Audio 0-10s: measured active-level span 12 dB.'}]}
+    report['evidence_warnings']=['Speech recognition unavailable; actual waveform evidence retained.']
+    page.evaluate('([report,id])=>window.renderCreative(report,id)',[report,SID])
+    assert 'Audio analyzed: delivery signals' in page.locator('#remoteReview').inner_text()
+    assert '12 dB' in page.locator('#remoteReview').inner_text()
+    assert report['evidence_warnings'][0] in page.locator('#remoteReview').inner_text()
+    assert 'Cognitive/audio evidence is unavailable' not in page.locator('#remoteReview').inner_text()
+    report['pacing']['audio_observations']['available']=False
+    report['evidence_warnings']=['No audio stream was found in this video.']
+    page.evaluate('([report,id])=>window.renderCreative(report,id)',[report,SID])
+    assert 'Audio analyzed:' not in page.locator('#remoteReview').inner_text()
+    assert 'No audio stream' in page.locator('#remoteReview').inner_text()
     page.set_viewport_size({'width': 390, 'height': 844})
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     assert not errors, errors

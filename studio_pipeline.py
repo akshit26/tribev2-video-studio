@@ -132,7 +132,7 @@ def timed_speech_segments(start, end, text, words, max_seconds=5):
 
 
 def _speech_worker(video: Path, output: Path, device: str, budget_mb: int):
-    from analyze_video import configure_environment
+    from studio_local_media import configure_environment
     configure_environment()
     if device != "cuda":
         raise ValueError("Speech inference is GPU-only.")
@@ -151,7 +151,23 @@ def _speech_worker(video: Path, output: Path, device: str, budget_mb: int):
     local = ROOT / "cache" / "faster-whisper-large-v3-turbo"
     source = str(local) if (local / "model.bin").exists() else "dropbox-dash/faster-whisper-large-v3-turbo"
     precision = "int8_float16" if device == "cuda" else "int8"
-    model = WhisperModel(source, device=device, compute_type=precision, cpu_threads=CPU_THREADS, num_workers=1)
+    def speech_progress(fraction, stage):
+        _write_json(output / "worker_progress.json", {"fraction": fraction, "stage": stage})
+
+    class PacedWhisperModel(WhisperModel):
+        # A single decoded audio window can yield several transcript segments.
+        # Check before starting more GPU work, never while publishing those segments.
+        fraction = 0.0
+        started_encoding = False
+
+        def encode(self, features):
+            if self.started_encoding:
+                stage_pause(speech_progress, self.fraction, "Waiting to encode the next audio window")
+            self.started_encoding = True
+            speech_progress(self.fraction, "Encoding speech")
+            return super().encode(features)
+
+    model = PacedWhisperModel(source, device=device, compute_type=precision, cpu_threads=CPU_THREADS, num_workers=1)
     # Use Whisper's own silence checks; the optional Silero VAD is a CPU model.
     regional_prompt = "Indian English and Hinglish conversation. Natural expressions may include paisa vasool and salon bhaiya. Preserve the original spoken language, names and code-switching."
     segments, info = model.transcribe(str(video), task="transcribe", word_timestamps=True, vad_filter=False, beam_size=3, chunk_length=15, temperature=0,
@@ -165,16 +181,15 @@ def _speech_worker(video: Path, output: Path, device: str, budget_mb: int):
     for segment in segments:
         words=[{"start":float(w.start),"end":float(w.end),"word":w.word.strip(),"probability":float(w.probability)} for w in (segment.words or [])]
         result["segments"].extend(timed_speech_segments(float(segment.start),float(segment.end),segment.text.strip(),words))
-        _write_json(output / "worker_progress.json", {"fraction": min(1, segment.end / max(info.duration, 1)), "stage": "Transcribing speech"})
-        stage_pause(lambda value, label: _write_json(output / "worker_progress.json", {"fraction": value, "stage": label}),
-                    min(1, segment.end / max(info.duration, 1)), "Pausing between speech segments")
+        model.fraction = min(1, segment.end / max(info.duration, 1))
+        speech_progress(model.fraction, "Transcribing speech")
     _transcript_files(result, output)
     del model
     gc.collect()
 
 
 def _vision_worker(output: Path, device: str, budget_mb: int):
-    from analyze_video import configure_environment
+    from studio_local_media import configure_environment
     configure_environment()
     import torch
     if device == "cuda":
@@ -207,7 +222,7 @@ def _vision_worker(output: Path, device: str, budget_mb: int):
 
 
 def _emotion_worker(output: Path, device: str, budget_mb: int):
-    from analyze_video import configure_environment
+    from studio_local_media import configure_environment
     configure_environment()
     import torch
     if device == "cuda":
@@ -438,7 +453,7 @@ def ocr_analysis(video, output, progress):
 
 def _inspect_worker(video, output):
     from moviepy import VideoFileClip
-    from analyze_video import inspect_video
+    from studio_local_media import inspect_video
     with VideoFileClip(str(video)) as clip:
         if not clip.duration or not 0 < clip.duration <= MAX_DURATION:
             raise ValueError('Please upload a video between 0 and 600 seconds long.')
@@ -680,11 +695,13 @@ def generate_viral_script_pipeline(request,complete,save,progress,save_draft=Non
     they do not create a quality score or cause another model call.
     """
     from studio_script_writer import (validate_product_identity,compact_brief,system_prompt,
-        validate_final_script,final_script_issues,reference_cards,final_script_guidance,creator_closing_issues)
+        validate_final_script,final_script_issues,reference_cards,final_script_guidance,creator_closing_issues,
+        lock_script_opening,locked_hook_issues)
     from studio_persona_lookup import retrieve_personas
     from studio_evaluation import critique_algorithmic_draft,sterile_cleanup_sequence
-    from studio_editor import edit_script_and_hooks,compose_script
+    from studio_editor import edit_script_and_hooks, compose_script, repeats_opening
     brief=request['brief']
+    selected_hook=request.get('selected_hook')
     validate_product_identity(brief)
     context=compact_brief(brief)
     # Retrieve only matching creator voices rather than inserting the whole desk.
@@ -696,6 +713,8 @@ def generate_viral_script_pipeline(request,complete,save,progress,save_draft=Non
         if request.get(key):context[key]=request[key]
     master=system_prompt(brief)
     prompt=('Write one algorithmic draft.' if getattr(complete,'system_prompt',None)==master else master)
+    if selected_hook:
+        prompt+='\nLOCKED OPENING: Use selected_hook.spoken verbatim as the first spoken words. Never change this hook, including during refinement. Develop the selected concept and deliver its payoff in the body. If it violates a rule, retain it for review rather than silently replacing it.'
     prompt+='\nBRIEF: '+json.dumps(context,ensure_ascii=False)
     candidate=None;critique=None;body='';hooks=[];issues=[];stages=[];stage_error=None
     try:
@@ -703,7 +722,7 @@ def generate_viral_script_pipeline(request,complete,save,progress,save_draft=Non
         began=time.monotonic()
         draft_tokens=12000 if brief['content_duration']=='long' else 2500
         raw=complete(prompt,draft_tokens,'Draft 1')
-        try:candidate=validate_final_script(raw)
+        try:candidate=lock_script_opening(validate_final_script(raw),selected_hook)
         except ValueError:
             reject=getattr(complete,'reject',None)
             if callable(reject):reject(prompt,draft_tokens,'Draft 1')
@@ -714,13 +733,16 @@ def generate_viral_script_pipeline(request,complete,save,progress,save_draft=Non
         began=time.monotonic()
         critique=critique_algorithmic_draft(candidate['final_script'],brief,complete)
         stages.append(dict(stage='critic',elapsed_seconds=round(time.monotonic()-began,3)))
-        progress(.62,'Editor: applying critique and creating three A/B hooks')
+        progress(.62,'Editor: refining the selected concept with its exact hook' if selected_hook else 'Editor: applying critique and creating three A/B hooks')
         began=time.monotonic()
-        body,hooks=edit_script_and_hooks(candidate['final_script'],critique,brief,complete,request.get('revision_notes',''))
+        body,hooks=edit_script_and_hooks(candidate['final_script'],critique,brief,complete,request.get('revision_notes',''),selected_hook)
         stages.append(dict(stage='editor',elapsed_seconds=round(time.monotonic()-began,3)))
         for hook in hooks:
             variant=compose_script(hook['text'],body)
             flags=final_script_issues({'final_script':variant},brief)
+            if repeats_opening(hook['text'], body):
+                flags.append('The first body sentence repeats the opening. Replace it with the next action.')
+            flags.extend(locked_hook_issues(variant,selected_hook))
             flags.extend(creator_closing_issues(variant,brief))
             if sterile_cleanup_sequence(variant):flags.append('Weave cleanup into conversational speech instead of bare commands.')
             hook['issues']=list(dict.fromkeys(flags))
@@ -736,7 +758,13 @@ def generate_viral_script_pipeline(request,complete,save,progress,save_draft=Non
         issues.append('Actor-critic stage unavailable: '+str(exc)[:500])
     if candidate is None:
         raise ValueError('Actor produced no usable script. No completed draft is available. '+str(stage_error)[:500]) from stage_error
-    approved=not issues and len(hooks)==3
+    approved=not issues and len(hooks)==(1 if selected_hook else 3)
+    generation_error=None
+    if stage_error:
+        from studio_script_hf import OutputLimitError
+        generation_error=dict(stage=('actor','critic','editor')[min(len(stages),2)],
+                              kind='output_limit' if isinstance(stage_error,OutputLimitError) else 'provider_error',
+                              message=str(stage_error)[:500])
     assessment={'score':None,'critique':'One draft, one mechanical critique and one editor pass completed.' if approved else '; '.join(issues),
         'criteria':[],'blockers':list(dict.fromkeys(issues)),'unsupported_claims':[],
         'method':'Single-pass actor-critic editing plus deterministic safety checks; no predicted virality or final model grade.'}
@@ -744,14 +772,16 @@ def generate_viral_script_pipeline(request,complete,save,progress,save_draft=Non
     if not isinstance(model,str):model='selected writer'
     result={'pipeline_version':'actor-critic-v1','pipeline':{'kind':'actor_critic','draft_model':model,'analysis_model':model,
                 'editor_model':model,'stages':stages,'model_calls_completed':len(stages)},
-        'final_script':candidate['final_script'],'script_body':body,'ab_hooks':hooks,'selected_hook_kind':'problem',
+        'final_script':candidate['final_script'],'script_body':body,'ab_hooks':hooks,'selected_hook_kind':'selected' if selected_hook else 'problem',
+        'selected_hook':selected_hook,
         'mechanical_critique':critique,'best':{'script':candidate,'assessment':assessment},'brief':brief,
         'evaluation':None,'approved':approved,'target_met':approved,'quality_status':'ready' if approved else 'needs_review',
-        'stop_reason':'single_pass_complete' if approved else 'deterministic_checks_failed','history':[],'gate_history':[],
+        'stop_reason':'generation_incomplete' if stage_error else 'single_pass_complete' if approved else 'deterministic_checks_failed',
+        'generation_error':generation_error,'history':[],'gate_history':[],
         'reference_ids':[c['id'] for c in cards],
         'revision_notes':request.get('revision_notes',''),'parent_script_id':request.get('parent_script_id')}
     save(result)
-    progress(1,'Script and three hooks ready' if approved else 'Draft retained; review the flagged issues')
+    progress(1,('Script ready with your selected hook' if selected_hook else 'Script and three hooks ready') if approved else 'Draft retained; review the flagged issues')
     return result
 
 
@@ -772,7 +802,7 @@ def extract_audit_frame(video, timestamp, destination):
 def _run_observation_cognitive_audit(video, output, visual_frames, progress, brief=None):
     """One audio/simulation pass; below 70, exactly one independently checked rewrite."""
     import imageio_ffmpeg
-    from studio_av_signals import transcribe_pacing, corrected_transcript_pacing
+    from studio_av_signals import analyze_audio_evidence
     from studio_virality import simulate_cognitive_response
     from studio_script_writer import system_prompt, FORMATS, validate_final_script, claim_issues
     from studio_script_team import chat_json, MODEL, nvidia_token
@@ -791,28 +821,35 @@ def _run_observation_cognitive_audit(video, output, visual_frames, progress, bri
     visual_frames=[f for f in visual_frames if 0 <= f['timestamp'] < duration]
     if not visual_frames:
         raise ValueError('Visual evidence is missing or outside the uploaded video.')
-    progress(45, 'Extracting audio and Whisper word timestamps')
+    progress(45, 'Listening through speech recognition and measuring decoded audio delivery')
     try:
         try:
             saved_input=json.loads((output / 'review_input.json').read_text(encoding='utf-8'))
             corrected=saved_input.get('transcript',{})
         except (OSError,ValueError,AttributeError):
             corrected={}
-        if corrected.get('manually_corrected') is True:
-            pacing=corrected_transcript_pacing(corrected,duration)
-        else:
-            pacing = transcribe_pacing(video, output, (brief or {}).get('language', 'auto'))
+        pacing=analyze_audio_evidence(video,output,duration,(brief or {}).get('language','auto'),corrected)
     except Exception as exc:
         pacing = {'available': False, 'wpm': None, 'duration_seconds': duration,
                   'words': [], 'text': '', 'dead_air': [], 'note': 'Audio transcription unavailable: ' + type(exc).__name__}
     _write_json(output / 'transcript.json', pacing)
     (output / 'transcript.txt').write_text(pacing['text'], encoding='utf-8')
-    progress(65, 'Cloud simulator is combining visual evidence, transcript and pacing')
+    progress(65, 'Cloud simulator is combining visual evidence, speech and decoded audio delivery')
     cognitive = simulate_cognitive_response(visual_frames, pacing['text'], pacing, brief)
+    evidence_warnings=([f'{discarded_frames} out-of-range visual timestamps were excluded.'] if discarded_frames else [])
+    if not pacing.get('available'):evidence_warnings.append(pacing['note'])
+    if not pacing.get('audio_observations',{}).get('available'):
+        evidence_warnings.append(pacing.get('audio_observations',{}).get('note','Decoded audio delivery measurements are unavailable.'))
+    evidence_warnings.extend(pacing.get('warnings',[]))
     result = {'cognitive': cognitive, 'pacing': pacing, 'audit': {'triggered': False},
-              'evidence_warnings': ([f'{discarded_frames} out-of-range visual timestamps were excluded.'] if discarded_frames else [])}
+              'evidence_warnings': list(dict.fromkeys(evidence_warnings))}
     _write_json(output / 'cognitive_audit.json', result)
-    if cognitive['attention_retention_score'] >= 70:
+    score = cognitive['attention_retention_score']
+    if score is None or score >= 70:
+        return result
+    if not pacing['text'].strip():
+        result['audit']['skip_reason'] = 'There is no spoken transcript to revise. Use the visual feedback to edit the clip.'
+        _write_json(output / 'cognitive_audit.json', result)
         return result
     progress(80, 'Attention estimate below 70: one script rewrite and PDF audit')
     kind = 'short' if duration <= 40 else 'mid' if duration <= 90 else 'long'
@@ -888,7 +925,7 @@ def _run_observation_cognitive_audit(video, output, visual_frames, progress, bri
 
 
 def run_cognitive_audit(video,output,visual_frames,progress,brief=None):
-    """Unified pixel/transcript/WPM simulation after parallel media extraction."""
+    """Unified pixels, recognized speech and decoded audio delivery review."""
     if visual_frames and not any(frame.get('path') for frame in visual_frames):
         # Previously saved observation-only evidence remains reviewable.
         return _run_observation_cognitive_audit(video,output,visual_frames,progress,brief)
@@ -906,26 +943,30 @@ def run_cognitive_audit(video,output,visual_frames,progress,brief=None):
     try:
         corrected=json.loads((output/'review_input.json').read_text(encoding='utf-8')).get('transcript',{})
     except (OSError,ValueError,AttributeError):corrected={}
-    progress(15,'Extracting video frames and Whisper speech evidence in parallel')
+    progress(15,'Extracting video frames, recognized speech and actual audio delivery')
     media=asyncio.run(extract_media_parallel(video,output,duration,(brief or {}).get('language','auto'),corrected))
     pacing=media['pacing']
     _write_json(output/'transcript.json',pacing)
     (output/'transcript.txt').write_text(pacing['text'],encoding='utf-8')
     if not media['frames']:raise ValueError('No actual visual frames were extracted; no cognitive score assigned.')
-    progress(45,'Nemotron is reviewing pixels, transcript, word timings and WPM')
+    progress(45,'Nemotron is reviewing pixels, speech, word timings and audio delivery')
     cognitive=simulate_cognitive_response(media['frames'],pacing['text'],pacing,brief,
         progress=lambda stage:progress(45,'Cognitive simulation: '+stage))
     result={'cognitive':cognitive,'pacing':pacing,'audit':{'triggered':False},
             'visual_frames':cognitive.get('visual_observations',[]),
             'extraction_seconds':media['extraction_seconds'],'evidence_warnings':media['warnings']}
     _write_json(output/'cognitive_audit.json',result)
-    if cognitive['attention_retention_score']>=70:return result
+    score = cognitive['attention_retention_score']
+    if score is None or score >= 70:
+        return result
+    if not pacing['text'].strip():
+        result['audit']['skip_reason'] = 'There is no spoken transcript to revise. Use the visual feedback to edit the clip.'
+        _write_json(output / 'cognitive_audit.json', result)
+        return result
     progress(72,'Attention below 70: actor-critic revision and three-page PDF audit')
     from studio_script_writer import brief_values
     from studio_script_team import chat_json
     from studio_script_nvidia import nvidia_token
-    from studio_evaluation import CRITIC_SYSTEM
-    from studio_editor import EDITOR_SYSTEM
     context=dict(brief or {})
     context.setdefault('topic','Creator video revision')
     context.setdefault('facts','No verified product efficacy or experience supplied. Describe only the supplied evidence.')
@@ -934,14 +975,14 @@ def run_cognitive_audit(video,output,visual_frames,progress,brief=None):
     result['audit']=audit
     _write_json(output/'cognitive_audit.json',result)
     try:
-        from studio_script_writer import system_prompt
+        from studio_script_writer import stage_system_prompt
         context=brief_values(context)
         if (brief or {}).get('brand_context'):context['brand_context']=brief['brand_context']
         request={'brief':context,'revision_notes':cognitive['psychological_critique'],
                  'previous_script':{'final_script':pacing['text']}}
         def complete(prompt,tokens,label):
             from studio_script_team import draft_reasoning_effort
-            system=CRITIC_SYSTEM if label.startswith('Internal critique') else EDITOR_SYSTEM if label.startswith('Editor') else system_prompt(context)
+            system=stage_system_prompt(context, label)
             def preview(content):pass
             preview.status=lambda message:progress(80,label+': '+message)
             return chat_json(nvidia_token('COGNITIVE_API_KEY') or nvidia_token('GEMMA_API_KEY') or nvidia_token(),DEFAULT_COGNITIVE_MODEL,

@@ -92,7 +92,7 @@ def install(server):
     def process(script_id, request):
         path = directory(script_id)
         begun = time.monotonic()
-        state = {"id": script_id, "status": "running", "stage": "Starting hosted writer" if request["brief"].get("writer_backend") in {"huggingface", "nvidia", "team", "fast"} else "Starting local writer", "progress": 1, "started_at": time.time(), "brief": request["brief"]}
+        state = {"id": script_id, "status": "running", "stage": "Starting hosted writer" if request["brief"].get("writer_backend") in {"huggingface", "nvidia", "team", "fast", "groq", "mistral", "openai"} else "Starting local writer", "progress": 1, "started_at": time.time(), "brief": request["brief"]}
         try:
             persist(path, state)
             def progress(percent, stage):
@@ -110,6 +110,15 @@ def install(server):
             elif request['brief'].get('writer_backend')=='team':
                 from studio_script_team import run_team_writer
                 run_team_writer(path,request,progress)
+            elif request['brief'].get('writer_backend') == 'openai':
+                from studio_script_openai import run_openai_writer
+                run_openai_writer(path, request, progress)
+            elif request['brief'].get('writer_backend')=='mistral':
+                from studio_script_mistral import run_mistral_writer
+                run_mistral_writer(path,request,progress)
+            elif request['brief'].get('writer_backend')=='groq':
+                from studio_script_groq import run_groq_writer
+                run_groq_writer(path,request,progress)
             else:
                 from studio_pipeline import _run_worker, stage_pause
                 stage_pause(progress, 1, "Waiting for the GPU to be ready")
@@ -129,7 +138,7 @@ def install(server):
             state.update(status="completed", progress=100, stage="Script ready" if (path / "script_result.json").exists() else "Hook options ready")
             if (path / 'script_result.json').exists():
                 saved=json.loads((path / 'script_result.json').read_text(encoding='utf-8'))
-                if saved.get('approved') is True:state.update(stage='Edited script and three hooks ready' if saved.get('pipeline_version')=='actor-critic-v1' else 'Script approved by pre-scoring gate')
+                if saved.get('approved') is True:state.update(stage='Script ready with your selected hook' if saved.get('selected_hook') else 'Edited script and three hooks ready' if saved.get('pipeline_version')=='actor-critic-v1' else 'Script approved by pre-scoring gate')
                 if saved.get('quality_status')=='needs_review':state.update(stage='Draft saved; revise the flagged issues',warning='This draft has not passed the writing constraints.')
             if request["mode"] == "hooks" and not (path / "script_result.json").exists():
                 result = json.loads((path / "hooks.json").read_text(encoding="utf-8")) if (path / "hooks.json").exists() else {}
@@ -162,6 +171,14 @@ def install(server):
     def engines():
         from studio_script_hf import configuration
         return configuration()
+
+    @app.post('/api/scripts/recommendations')
+    def recommendations(values: Annotated[dict, Body()]):
+        try:
+            brief=writer.brief_values(values.get('brief',values))
+        except (ValueError,TypeError) as exc:
+            raise HTTPException(422,str(exc)) from None
+        return {'formats':writer.script_type_recommendations(brief),'hook_options_per_script':writer.HOOK_OPTION_COUNT}
 
     @app.get("/api/scripts/personas")
     def personas():
@@ -282,6 +299,8 @@ def install(server):
             if isinstance(raw_brief,dict) and 'content_duration' in values:
                 raw_brief=dict(raw_brief,content_duration=values['content_duration'])
             brief = writer.brief_values(raw_brief)
+            if brief.get('require_viral_research') and not brief.get('research_id'):
+                raise ValueError('Find verified videos with at least 100K views before creating hook concepts or scripts.')
             brief["generation_seed"] = uuid.uuid4().int % 2147483647
             from studio_script_hf import validate_configuration
             validate_configuration(brief)
@@ -297,7 +316,9 @@ def install(server):
             if hook is not None:
                 if not isinstance(hook, dict):
                     raise ValueError("Choose a valid hook.")
-                hook = {k: writer.text(hook.get(k), 350) for k in ("angle", "spoken", "payoff")}
+                hook = {"spoken":writer.text(hook.get('spoken'),350),
+                        "angle":writer.text(hook.get('angle') or 'Selected concept',350),
+                        "payoff":writer.text(hook.get('payoff') or hook.get('concept') or 'Deliver the selected concept.',350)}
                 hook.update(visual="", overlay="")
                 for key in ("concept", "why_stop", "creative_route"):
                     if values["selected_hook"].get(key):
@@ -329,12 +350,18 @@ def install(server):
             if parent_script_id is not None:
                 if not isinstance(parent_script_id,str) or not server.JOB_ID.fullmatch(parent_script_id):
                     raise ValueError("Choose a valid original script.")
-                read(parent_script_id)
+                parent=read(parent_script_id)
+                parent_hook=parent.get('result',{}).get('selected_hook')
+                if parent_hook:
+                    if hook and hook['spoken']!=parent_hook.get('spoken'):
+                        raise ValueError('Refinements keep the chosen hook unchanged. Select a new concept to choose another hook.')
+                    hook=parent_hook
             scene_index = values.get("scene_index")
             if scene_index is not None and (type(scene_index) is not int or previous is None or not 0 <= scene_index < len(previous.get("scenes",[]))):
                 raise ValueError("Choose an existing scene to regenerate.")
-            if len(json.dumps(brief, ensure_ascii=False)) > 6500:
-                raise ValueError("Brief and references are too long for the local model. Shorten the facts or deselect experiment notes.")
+            brief_limit=6500 if brief.get('writer_backend')=='local' else 24000
+            if len(json.dumps(writer.compact_brief(brief), ensure_ascii=False)) > brief_limit:
+                raise ValueError("Brief and references are too long for this writer. Shorten the facts or reference notes.")
         except (ValueError, OSError, KeyError, TypeError, AttributeError) as exc:
             raise HTTPException(422, str(exc)) from None
         request = {"mode": mode, "brief": brief, "selected_hook": hook, "previous_script": previous, "scene_index": scene_index, "revision_notes":revision_notes,"parent_script_id":parent_script_id}
@@ -384,14 +411,15 @@ def install(server):
                     raise HTTPException(422,str(exc)) from None
                 request["brief"].update(writer_backend="local",local_model=choice,hf_credits_allowed=False)
                 _write_json(path / "review_input.json", {"script_request":request})
-            elif values and values.get('writer_backend')=='fast':
-                from studio_script_fast import validate_configuration
-                try:validate_configuration(request['brief'])
+            elif values and values.get('writer_backend') in {'fast','team','groq','mistral','openai'}:
+                from studio_script_hf import validate_configuration
+                updated=dict(request['brief'],writer_backend=values['writer_backend'],hf_credits_allowed=False)
+                try:validate_configuration(updated)
                 except ValueError as exc:raise HTTPException(422,str(exc)) from None
-                request['brief'].update(writer_backend='fast',hf_credits_allowed=False)
+                request['brief']=updated
                 _write_json(path/'review_input.json',{'script_request':request})
             elif values and values.get("writer_backend") is not None:
-                raise HTTPException(422,"Retry can switch to local only. Start a new brief to change hosted settings.")
+                raise HTTPException(422,"Retry can switch to local, GPT-OSS, Fast, Mistral or Groq. Start a new brief to change Hugging Face settings.")
             if request["brief"].get("writer_backend", "local") == "local":
                 server.require_memory()
             from studio_script_hf import validate_configuration

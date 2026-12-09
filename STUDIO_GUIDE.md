@@ -6,13 +6,15 @@ Install the dependencies in [README.md](README.md), then use **Start Studio.cmd*
 
 ## Write a creator-led script
 
-Open **Script Writer**. Supply a product/topic, verified facts, audience, niche, language and authentic creator context if available. Saved brand documents supply factual context. Select a persona, content format and duration:
+Open **Script Writer** and fill the quick brief in about 30–40 seconds. Only the brief is required. Add guidelines or up to three sample video links if available, choose a script type or let the writer recommend one, and select length/language. Additional audience, proof, brand and engine settings stay collapsed:
 
-- Short: 35?60 words, an immediate hook and one purchase action.
-- Mid: 140?170 words with pacing cues every three sentences.
-- Long: 1,500?1,800 words with 3?5 sections and one action near the end.
+- Short: 35–60 words with an immediate hook.
+- Mid: 140–170 words with regular visual pacing cues.
+- Long: 1,500–1,800 words with 3–5 sections and one action near the end.
 
-GPT-OSS is the default writer when its credentials are configured. NVIDIA independently scores the draft. Reasoning stays enabled, with up to 600 seconds per generation request and one fresh-client retry for transient connection failures inside that deadline. Failed jobs retain completed drafts. The scoring gate allows one rewrite; rejected output is not presented as approved.
+By default NVIDIA Nemotron researches similar concepts using public videos with at least 100,000 verified observed views. If no qualifying evidence is available, the researched job stops with a clear message. Uncheck the research option to generate directly from your brief. **Find 4 hooks + concepts** produces four original options. Each has an editable opening, concept and payoff. Choose one to build the script; that exact opening is preserved through later refinements.
+
+NVIDIA Nemotron 3.5 Super is the default when the NVIDIA writer key is configured. Mistral Large 4 is available when its NVIDIA key is configured as `MISTRAL_API_KEY`. Groq GPT-OSS 120B is an independent alternative using `GROQ_API_KEY`; choose a free-plan Groq account and respect its quotas. NVIDIA GPT-OSS remains available. Select the engine under **Audience, proof & more options**. Nemotron, Mistral, Groq and OpenAI each analyze references with their selected connection. The remaining writers use Muse research. The active writer uses a draft, mechanical critique and editor pass, followed by deterministic checks. Reasoning stays enabled. NVIDIA calls have a 180-second deadline with one bounded connection retry; Groq calls have a 90-second deadline and retain saved work if account limits are reached. A full research-and-writing run takes longer than the intake. Failed jobs retain completed drafts. Existing ratings remain available on saved work; rejected output is not presented as approved.
 
 Scripts appear in one expanding text area. Copy, edit, save or export the text. **Suggest changes** creates a new revision using your edited draft and instructions, preserving the original. Manual edits invalidate the displayed approval until reviewed again.
 
@@ -22,13 +24,13 @@ Local writing is available with optional local dependencies and downloaded model
 
 ## Review a video
 
-Upload an MP4 up to 20 MB through **Video review**. NVIDIA Nemotron analyzes visual evidence and returns hook, pacing and overall editing estimates with timestamped advice. Jobs run in the background and report failures explicitly. Scores are uncalibrated editorial estimates, not measured probabilities of virality or sales. The visual endpoint may not hear audio; consult the evidence and limitations shown in the report.
+Upload an MP4 up to 20 MB through **Video review**. NVIDIA Nemotron receives visual frames, a speech transcript and measurements from actual decoded audio, including delivery levels and quiet sections. The vision model does not natively hear raw sound. Missing audio or transcription is clearly flagged, while available waveform evidence survives transcription failure. Jobs run in the background and report failures explicitly. Scores are uncalibrated editorial estimates, not measured probabilities of virality or sales.
 
 Previously saved reports can be reopened and exported. The separate **AI video review** card on saved reports supports NVIDIA Nemotron and optional Gemma. Model outages do not produce invented scores.
 
 ## Research and experiments
 
-The Muse panel researches accessible reference videos, prioritizing YouTube Shorts, then TikTok, then Instagram. Existing local Whisper research transcribes actual speech. Muse examines timestamped evidence and reference principles to propose conditional mechanisms. Matching niche/language notes can guide future writing. Private or inaccessible sources are skipped. Observed views do not establish why a clip succeeded.
+Studio searches accessible YouTube, TikTok and Instagram videos and ranks qualifying results by observed view count. Only public metadata snapshots showing at least 100,000 views qualify. View counts and observation dates appear under **Sources, view counts & research notes**. Whisper transcribes actual speech; the selected research engine examines timestamped evidence and reference principles to propose conditional mechanisms. Private, inaccessible, below-threshold or unknown-count sources are skipped. Uploaded samples cannot prove public reach. Observed views do not establish why a clip succeeded.
 
 Record your own experiments with dates, variants, exposure, audience and outcomes. Kumo's optional estimate requires comparable real account history; it remains distinct from the editorial score.
 

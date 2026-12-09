@@ -6,22 +6,50 @@ import openai
 import studio_script_team as team
 
 class TeamTransportTests(unittest.TestCase):
-    def invoke(self, handler, model=team.MODEL, preview=None, effort='high'):
+    def invoke(self, handler, model=team.MODEL, preview=None, effort='high',stream=None):
         real=openai.AsyncOpenAI
         def client(**kwargs):
             self.assertEqual(kwargs['timeout'].read,180)
             self.assertEqual(kwargs['timeout'].connect,180)
             return real(http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),**kwargs)
         with patch('openai.AsyncOpenAI',side_effect=client):
-            return team.chat_json('test-key',model,'Return JSON','Test',1200,.7,preview,reasoning_effort=effort)
+            return team.chat_json('test-key',model,'Return JSON','Test',1200,.7,preview,reasoning_effort=effort,stream=stream)
+
+    def test_all_writing_roles_use_gpt_oss_without_a_gemma_key(self):
+        def credential(name):
+            self.assertNotEqual(name,'GEMMA_API_KEY')
+            return 'gpt-key' if name=='GPT_OSS_API_KEY' else ''
+        with patch.object(team,'credential',side_effect=credential),patch.object(team,'chat_json',return_value=({'ok':True},{})) as chat:
+            for label in ('Draft 1','Hook options 1','Critique 1','Hook critique 1','Internal critique','Editor and A/B hooks'):
+                with self.subTest(label=label):
+                    self.assertEqual(team.complete_stage('unused','unused','System','Prompt',1200,.7,None,label),({'ok':True},{}))
+                    self.assertEqual(chat.call_args.args[:2],('gpt-key',team.MODEL))
+                    if label.startswith('Editor'):
+                        self.assertEqual(chat.call_args.kwargs['reasoning_effort'],'low')
+                        self.assertIs(chat.call_args.kwargs['stream'],False)
+                    else:
+                        self.assertNotIn('stream',chat.call_args.kwargs)
+
+    def test_archived_voice_edit_uses_the_same_gpt_oss_connection(self):
+        result={'scenes':[]};request={'brief':{}}
+        with patch.object(team,'nvidia_token',return_value='gpt-key'),patch('studio_script_nvidia.voice_edit',return_value=(result,None)) as edit:
+            self.assertEqual(team.voice_edit('unused',result,request),(result,None))
+        edit.assert_called_once_with('gpt-key',result,request,model_override=team.MODEL,completion_override=team.chat_json)
 
     def test_short_drafts_keep_balanced_reasoning_and_reviewers_keep_full_effort(self):
         with patch.object(team,'credential',return_value=''):
             self.assertEqual(team.draft_reasoning_effort(2500,'Draft 1'),'medium')
             self.assertEqual(team.draft_reasoning_effort(12000,'Draft 1'),'high')
             self.assertEqual(team.draft_reasoning_effort(1400,'Critique 1'),'high')
+            self.assertEqual(team.draft_reasoning_effort(3500,'Editor and A/B hooks'),'medium')
+            self.assertEqual(team.draft_reasoning_effort(14000,'Editor and A/B hooks'),'high')
+            self.assertEqual(team.draft_reasoning_effort(3500,'Editor and A/B hooks',model=team.MODEL),'low')
+            self.assertEqual(team.draft_reasoning_effort(14000,'Editor and A/B hooks',model=team.MODEL),'low')
         with patch.object(team,'credential',return_value='high'):
             self.assertEqual(team.draft_reasoning_effort(2500,'Draft 1'),'high')
+            self.assertEqual(team.draft_reasoning_effort(3500,'Editor and A/B hooks',model=team.MODEL),'high')
+        with patch.object(team,'credential',return_value='medium'):
+            self.assertEqual(team.draft_reasoning_effort(3500,'Editor and A/B hooks',model=team.MODEL),'medium')
         seen=[]
         def handler(request):
             seen.append(json.loads(request.content))
@@ -29,6 +57,35 @@ class TeamTransportTests(unittest.TestCase):
         self.invoke(handler,model='nvidia/nemotron-3.5-super-vl-120b-a12b',effort='medium')
         self.assertEqual(seen[0]['reasoning_effort'],'medium')
         self.assertTrue(seen[0]['chat_template_kwargs']['enable_thinking'])
+
+    def test_gpt_oss_editor_can_return_buffered_json_with_low_reasoning(self):
+        seen=[]
+        def handler(request):
+            body=json.loads(request.content);seen.append(body)
+            if body['stream'] or body.get('reasoning_effort')!='low':return httpx.Response(422,json={})
+            return httpx.Response(200,json={'choices':[{'index':0,'message':{'role':'assistant','content':'{"script_body":"Edited body."}','reasoning_content':'PRIVATE'},'finish_reason':'stop'}]})
+        previews=[]
+        self.assertEqual(self.invoke(handler,effort='low',stream=False,preview=previews.append)[0],{'script_body':'Edited body.'})
+        self.assertEqual(len(seen),1)
+        self.assertEqual(seen[0]['max_tokens'],4096)
+        self.assertNotIn('PRIVATE',str(previews))
+
+    def test_actual_fast_editor_keeps_supported_reasoning_and_streaming(self):
+        import studio_script_fast as fast
+        seen=[];real=openai.AsyncOpenAI
+        def handler(request):
+            body=json.loads(request.content);seen.append(body)
+            expected='low' if body['model']==team.MODEL else 'medium'
+            if body.get('reasoning_effort')!=expected:return httpx.Response(422,json={})
+            return httpx.Response(200,json={'choices':[{'index':0,'message':{'role':'assistant','content':'{"script_body":"Edited body."}'},'finish_reason':'stop'}]})
+        def client(**kwargs):return real(http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),**kwargs)
+        def credential(name):return 'test-key' if name=='GPT_OSS_API_KEY' else ''
+        with patch.object(team,'credential',side_effect=credential),patch('openai.AsyncOpenAI',side_effect=client):
+            for provider in (team,fast):
+                self.assertEqual(provider.complete_stage('test-key',provider.MODEL,'System','Prompt',3500,.7,None,'Editor and A/B hooks')[0],{'script_body':'Edited body.'})
+        self.assertEqual([body['model'] for body in seen],[team.MODEL,fast.MODEL])
+        self.assertEqual([body['reasoning_effort'] for body in seen],['low','medium'])
+        self.assertEqual([body['stream'] for body in seen],[False,True])
 
     def test_sdk_final_content_only_and_high_reasoning(self):
         seen=[];previews=[]
@@ -39,7 +96,21 @@ class TeamTransportTests(unittest.TestCase):
         self.assertEqual(result,{'ok':True});self.assertEqual(usage['total_tokens'],10)
         self.assertNotIn('PRIVATE',str(previews));self.assertTrue(seen[0]['stream'])
         self.assertEqual(seen[0]['reasoning_effort'],'high');self.assertEqual(seen[0]['temperature'],.7)
-        self.assertEqual(seen[0]['max_tokens'],32768)
+        self.assertEqual(seen[0]['max_tokens'],4096)
+
+    def test_gpt_oss_short_and_long_stages_respect_endpoint_limit(self):
+        seen=[];real=openai.AsyncOpenAI
+        def handler(request):
+            body=json.loads(request.content);seen.append(body)
+            # NVIDIA documents max_tokens in [1,4096] for GPT-OSS 20B.
+            if not 1<=body['max_tokens']<=4096:return httpx.Response(422,json={})
+            return httpx.Response(200,json={'choices':[{'index':0,'message':{'role':'assistant','content':'{"ok":true}'},'finish_reason':'stop'}]})
+        def client(**kwargs):return real(http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),**kwargs)
+        with patch('openai.AsyncOpenAI',side_effect=client):
+            for budget in (1200,2500,12000):
+                self.assertEqual(team.chat_json('test-key',team.MODEL,'Return JSON','Test',budget,.7,reasoning_effort='medium')[0],{'ok':True})
+        self.assertEqual([body['max_tokens'] for body in seen],[4096]*3)
+        self.assertTrue(all(body['reasoning_effort']=='medium' for body in seen))
 
     def test_nemotron_role_budgets_preserve_draft_and_scoring_capacity(self):
         seen=[];real=openai.AsyncOpenAI
@@ -81,6 +152,7 @@ class TeamTransportTests(unittest.TestCase):
             return httpx.Response(200,json={'choices':[{'index':0,'message':{'role':'assistant','content':'{"ok":true}'},'finish_reason':'stop'}]})
         self.assertEqual(self.invoke(handler)[0],{'ok':True})
         self.assertEqual(len(calls),2)
+        self.assertEqual([json.loads(request.content)['stream'] for request in calls],[True,False])
 
     def test_repeated_connection_failure_is_bounded(self):
         calls=[]
@@ -152,6 +224,41 @@ class TeamTransportTests(unittest.TestCase):
         self.assertEqual(self.invoke(handler)[0],{'ok':True})
         self.assertEqual(len(calls),2)
 
+    def test_interrupted_raw_stream_is_retried_but_read_timeout_is_not(self):
+        for error,expected_calls,expected in ((httpx.ReadError,2,'could not connect'),
+                (httpx.RemoteProtocolError,2,'could not connect'),
+                (httpx.ReadTimeout,1,'within 180 seconds')):
+            with self.subTest(error=error.__name__):
+                calls=[]
+                class InterruptedStream(httpx.AsyncByteStream):
+                    async def __aiter__(self):
+                        yield b'data: {"choices":[{"index":0,"delta":{"content":"{}"}}]}\n\n'
+                        raise error('private transport details')
+                def handler(request):
+                    calls.append(request)
+                    return httpx.Response(200,headers={'content-type':'text/event-stream'},stream=InterruptedStream())
+                with self.assertRaisesRegex(team.HostedWriterError,expected) as caught:
+                    self.invoke(handler)
+                self.assertEqual(len(calls),expected_calls)
+                self.assertNotIn('private transport details',str(caught.exception))
+
+    def test_raw_protocol_interruption_recovers_with_fresh_connection(self):
+        calls=[]
+        class InterruptedStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'data: {"choices":[{"index":0,"delta":{"reasoning_content":"PRIVATE"}}]}\n\n'
+                raise httpx.RemoteProtocolError('Server disconnected')
+        def handler(request):
+            calls.append(request)
+            if len(calls)==1:
+                return httpx.Response(200,headers={'content-type':'text/event-stream'},stream=InterruptedStream())
+            return httpx.Response(200,json={'choices':[{'index':0,'message':{'role':'assistant','content':'{"ok":true}'},'finish_reason':'stop'}]})
+        previews=[]
+        self.assertEqual(self.invoke(handler,preview=previews.append)[0],{'ok':True})
+        self.assertEqual(len(calls),2)
+        self.assertEqual([json.loads(request.content)['stream'] for request in calls],[True,False])
+        self.assertNotIn('PRIVATE',str(previews))
+
     def test_tagged_reasoning_inside_content_never_reaches_stream_preview(self):
         previews=[]
         chunks=[{'choices':[{'index':0,'delta':{'content':'<|channel>analysisPRIVATE {"final_script":"secret"}'}}]},
@@ -163,9 +270,22 @@ class TeamTransportTests(unittest.TestCase):
         self.assertNotIn('PRIVATE',str(previews))
         self.assertNotIn('secret',str(previews))
 
+    def test_fragmented_private_channel_markers_never_reach_preview(self):
+        for channel in ('analysis','thought'):
+            with self.subTest(channel=channel):
+                previews=[]
+                pieces=['<|cha','nnel>'+channel+'PRIVATE', '<channel|>{"ok":true}']
+                chunks=[{'choices':[{'index':0,'delta':{'content':piece}}]} for piece in pieces]
+                chunks[-1]['choices'][0]['finish_reason']='stop'
+                def handler(request):
+                    return httpx.Response(200,headers={'content-type':'text/event-stream'},content=''.join('data: '+json.dumps(chunk)+'\n\n' for chunk in chunks))
+                self.assertEqual(self.invoke(handler,preview=previews.append)[0],{'ok':True})
+                self.assertTrue(previews)
+                self.assertTrue(all(preview=='{"ok":true}' for preview in previews))
+
     def test_truncated_completion_cannot_be_saved_as_valid(self):
         def handler(request):return httpx.Response(200,json={'choices':[{'index':0,'message':{'role':'assistant','content':'{}'},'finish_reason':'length'}]})
-        with self.assertRaisesRegex(ValueError,'reached its limit'):self.invoke(handler)
+        with self.assertRaisesRegex(ValueError,'4,096 tokens including reasoning'):self.invoke(handler)
 
     def test_gemma_enables_thinking_and_status_failure_has_no_retry(self):
         seen=[]

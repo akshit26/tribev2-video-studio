@@ -8,8 +8,8 @@ class FinalScriptTests(unittest.TestCase):
         for raw in ({'scenes':[]},{'final_script':'Hi','title':'Extra'},{'final_script':''}):
             with self.assertRaises(ValueError):validate_final_script(raw)
         self.assertEqual(validate_script({'final_script':TEXT},{}),{'final_script':TEXT})
-    def test_both_entry_modes_generate_only_final_script_and_export_text(self):
-        for mode in ('hooks','script'):
+    def test_script_mode_generates_only_final_script_and_export_text(self):
+        for mode in ('script',):
             with tempfile.TemporaryDirectory() as tmp:
                 p=Path(tmp);brief={'topic':'Notebook','facts':'80 blank pages','duration':30,'language':'English'}
                 (p/'review_input.json').write_text(json.dumps({'script_request':{'mode':mode,'brief':brief}}))

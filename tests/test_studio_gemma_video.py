@@ -22,12 +22,25 @@ class GemmaVideoTests(unittest.TestCase):
         def client(**kwargs):
             self.assertEqual(kwargs['timeout'].read,180)
             return real(http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),**kwargs)
-        with tempfile.TemporaryDirectory() as folder,patch('openai.AsyncOpenAI',side_effect=client),patch('studio_script_nvidia.nvidia_token',return_value='test-key'):
+        audio={'transcript':'Actual spoken hook','audio_pacing':{'available':True,'wpm':120},'audio_observations':{'available':True,'rms_dbfs':-18}}
+        with tempfile.TemporaryDirectory() as folder,patch('openai.AsyncOpenAI',side_effect=client),patch('studio_script_nvidia.nvidia_token',return_value='test-key'),patch.object(gemma,'review_audio_context',return_value=audio):
             path=Path(folder)/'input.mp4';path.write_bytes(MP4)
             self.assertEqual(asyncio.run(gemma.analyze_virality(path)),RESULT)
         body=seen[0];self.assertEqual(body['model'],gemma.MODEL)
         media=body['messages'][0]['content'][1]
         self.assertEqual(media['type'],'video_url');self.assertTrue(media['video_url']['url'].startswith('data:video/mp4;base64,'))
+        instruction=body['messages'][0]['content'][0]['text']
+        self.assertIn('Actual spoken hook',instruction)
+        self.assertIn('"rms_dbfs": -18',instruction)
+        self.assertIn('does not mean you can hear',instruction)
+
+    def test_nemotron_direct_review_receives_decoded_audio_evidence(self):
+        audio={'transcript':'Spoken hook from the audio','audio_pacing':{'available':True,'wpm':150},'audio_observations':{'available':True}}
+        with tempfile.TemporaryDirectory() as folder,patch('studio_script_nvidia.nvidia_token',return_value='test-key'),patch.object(gemma,'review_audio_context',return_value=audio),patch('studio_script_team.chat_json',return_value=(RESULT,{})) as api:
+            path=Path(folder)/'input.mp4';path.write_bytes(MP4)
+            self.assertEqual(asyncio.run(gemma.analyze_virality(path,gemma.NEMOTRON)),RESULT)
+        self.assertIn('Spoken hook from the audio',api.call_args.args[2])
+        self.assertIn('"wpm": 150',api.call_args.args[2])
     def test_background_result_failure_and_persistence_do_not_change_original_report(self):
         with tempfile.TemporaryDirectory() as folder,patch.object(server,'RESULTS_DIR',Path(folder)),patch.object(server,'_jobs',{}),patch('studio_script_nvidia.nvidia_token',return_value='test-key'):
             sid='e'*32;directory=Path(folder)/sid;directory.mkdir()

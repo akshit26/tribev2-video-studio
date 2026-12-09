@@ -342,12 +342,9 @@ def semantic_worker(output: Path, device: str, budget_mb: int, probe: bool = Fal
         gpu_cache['save_partial']=save_partial
         try:
             active_system = script_system if script_mode else SYSTEM
-            if script_mode and label.startswith('Internal critique'):
-                from studio_evaluation import CRITIC_SYSTEM
-                active_system=CRITIC_SYSTEM
-            elif script_mode and label.startswith('Editor'):
-                from studio_editor import EDITOR_SYSTEM
-                active_system=EDITOR_SYSTEM
+            if script_mode:
+                from studio_script_writer import stage_system_prompt
+                active_system=stage_system_prompt(report['script_request']['brief'],label)
             if script_mode and label.startswith("Hook critique"):
                 active_system += ("\nYou are reviewing staged entertainment, not a scientific paper. Never reject a fictional premise "
                     "because it is fictional, lacks clinical evidence or is not real microbiology. A talking flake, courtroom "

@@ -18,16 +18,16 @@ def approved():
 
 
 class HostedWriterTests(unittest.TestCase):
-    def test_local_is_default_and_does_not_need_a_token(self):
-        b=writer.brief_values({"topic":"Notebook","facts":"80 pages."})
+    def test_explicit_local_does_not_need_a_token(self):
+        b=writer.brief_values({"topic":"Notebook","facts":"80 pages.","writer_backend":"local"})
         self.assertEqual(b['writer_backend'],'local')
         self.assertFalse(b['hf_credits_allowed'])
         with patch.object(hf,'hf_token',side_effect=AssertionError('Local must not read credentials')):
             hf.validate_configuration(b)
 
-    def test_gptoss_is_preferred_when_both_api_writers_are_configured(self):
-        with patch('studio_script_team.ready',return_value=True),patch('studio_script_fast.ready',return_value=True):
-            self.assertEqual(hf.configuration()['default_backend'],'team')
+    def test_nemotron_is_preferred_when_both_api_writers_are_configured(self):
+        with patch('studio_script_mistral.ready',return_value=False),patch('studio_script_groq.ready',return_value=False),patch('studio_script_team.ready',return_value=True),patch('studio_script_fast.ready',return_value=True):
+            self.assertEqual(hf.configuration()['default_backend'],'fast')
 
     def test_hosted_requires_real_boolean_opt_in_and_known_model(self):
         b=approved();b['hf_credits_allowed']=False
@@ -47,7 +47,7 @@ class HostedWriterTests(unittest.TestCase):
                     self.assertEqual(hf.hf_token(),'hf_TESTENVONLY')
 
     def test_configuration_exposes_only_token_presence(self):
-        with patch.object(hf,'hf_token',return_value='hf_TESTONLY'), patch('studio_script_nvidia.nvidia_token',return_value=''), patch('studio_script_team.ready',return_value=False):
+        with patch('studio_script_mistral.ready',return_value=False),patch('studio_script_groq.ready',return_value=False),patch.object(hf,'hf_token',return_value='hf_TESTONLY'), patch('studio_script_nvidia.nvidia_token',return_value=''), patch('studio_script_team.ready',return_value=False):
             config=hf.configuration()
         self.assertTrue(config['token_configured'])
         self.assertNotIn('hf_TESTONLY',json.dumps(config))

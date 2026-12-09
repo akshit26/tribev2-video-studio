@@ -14,13 +14,28 @@ window.renderCreative = function(report,id) {
       add('p',report.result.timestamped_revision_advice);
     }
     add('p',report.dashboard.policy);
+    const audio=report.pacing?.audio_observations;
+    if(audio?.available){
+      add('h3',report.pacing?.available?'Audio analyzed: speech + delivery':'Audio analyzed: delivery signals');
+      add('p',audio.note||'Decoded sound levels, quiet sections and delivery observations were supplied to the reviewer.');
+      for(const source of audio.sources||[])add('p',source.text||source.observation||JSON.stringify(source));
+    }
+    for(const warning of report.evidence_warnings||[])add('p',warning);
     if(report.cognitive){
       const refine=document.createElement('a');refine.textContent='Write a new script from this review';refine.href='/writer?video='+encodeURIComponent(id);refine.className='button';panel.append(refine);
       const c=report.cognitive;
-      add('h3','Cognitive simulation: attention '+c.attention_retention_score+'/100');
-      add('p','Emotion hypothesis: '+c.emotional_arousal_state+' | Cognitive load warning: '+(c.cognitive_load_warning?'Yes':'No')+' | WPM: '+(report.pacing?.wpm??'Unavailable'));
+      if(c.attention_retention_score == null){
+        add('h3','Insufficient evidence to score attention');
+      }else{
+        add('h3','Cognitive simulation: attention '+c.attention_retention_score+'/100');
+        add('p','Emotion hypothesis: '+c.emotional_arousal_state+' | Cognitive load warning: '+(c.cognitive_load_warning?'Yes':'No')+' | WPM: '+(report.pacing?.wpm??'Unavailable'));
+      }
       add('p',c.psychological_critique);
-      add('p','Uncalibrated editorial hypotheses; no audience reaction was measured.');
+      if(c.failure_timestamps?.length)add('h3','Moments to edit');
+      for(const item of c.failure_timestamps||[])add('p',item.timestamp.toFixed(2)+'s — '+item.reason);
+      if(c.visual_observations?.length)add('h3','What the sampled frames show');
+      for(const item of c.visual_observations||[])add('p',item.timestamp.toFixed(2)+'s — '+item.observation);
+      if(report.audit?.skip_reason)add('p',report.audit.skip_reason);
       for(const gap of report.pacing?.dead_air||[])add('p','Speech-free gap: '+gap.start.toFixed(1)+'–'+gap.end.toFixed(1)+'s');
       if(report.audit?.triggered){
         add('h3','One rewrite attempt — '+(report.audit.rewrite_approved?'passed text review':'needs review'));
@@ -36,7 +51,8 @@ window.renderCreative = function(report,id) {
         add('p',report.pacing.note||'Whisper transcript and pacing are available; cognitive simulation is unavailable.');
         for(const gap of report.pacing.dead_air||[])add('p','Speech-free gap: '+gap.start.toFixed(1)+'–'+gap.end.toFixed(1)+'s');
         add('p','Cognitive simulation is unavailable. Visual scores and audio measurements remain separate.');
-      }else add('p','Cognitive/audio evidence is unavailable. No unified score was assigned.');
+      }else if(audio?.available)add('p','Speech transcription and cognitive simulation are unavailable. Decoded audio delivery measurements were supplied to the reviewer.');
+      else add('p','Cognitive/audio evidence is unavailable. No unified score was assigned.');
     }
     const video=document.createElement('video');video.controls=true;video.preload='metadata';video.style.width='100%';video.src='/api/jobs/'+encodeURIComponent(id)+'/video';panel.append(video);
     const download=document.createElement('a');download.textContent='Download review JSON';download.href='/api/jobs/'+encodeURIComponent(id)+'/files/report.json';panel.append(download);

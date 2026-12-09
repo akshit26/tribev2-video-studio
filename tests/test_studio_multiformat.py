@@ -14,6 +14,29 @@ def with_visuals(text,separator='. '):
 SHORT=with_visuals('Drain hair looks like a tiny swamp creature. A silicone catcher sits over the drain and catches loose hair. When you are done, lift it, remove the hair, give it a rinse, and reuse it. Grab one before your next shower.')
 
 class MultiFormatValidationTests(unittest.TestCase):
+    def test_requested_cta_does_not_verify_a_delivery_time(self):
+        brief=dict(topic='Coconut shampoo',facts='Plum coconut shampoo',cta='Get yours in 10 min with Blinkit')
+        for line in ('Get yours in 10 min with Blinkit.', 'Order on Blinkit in 10 minutes.', 'Delivered within 10 minutes.'):
+            self.assertIn('Unsupported delivery-time',' '.join(writer.claim_issues(line,brief)))
+        self.assertEqual(writer.claim_issues('Check availability on Blinkit before your next wash.',brief),[])
+        self.assertEqual(writer.claim_issues('Rinse within 10 minutes.',brief),[])
+        verified=dict(brief,facts=brief['facts']+'. Delivery within 10 minutes.')
+        self.assertEqual(writer.claim_issues('Get yours in 10 min with Blinkit.',verified),[])
+        self.assertTrue(writer.claim_issues('Get yours in 5 min with Blinkit.',verified))
+        brand=dict(brief,brand_context={'documents':{'product_facts':'Delivery within 10 minutes.'}})
+        self.assertEqual(writer.claim_issues('Get yours in 10 min with Blinkit.',brand),[])
+        negated=dict(brief,facts='Delivery is not guaranteed within 10 minutes.')
+        self.assertTrue(writer.claim_issues('Get yours in 10 min with Blinkit.',negated))
+
+    def test_shampoo_edit_cannot_paraphrase_unsupported_experience_into_approval(self):
+        brief=dict(topic='Coconut shampoo',facts='Plum coconut shampoo',creator_experience='')
+        for line in ('I finally reached for Plum coconut shampoo.', 'I squeezed some into my palm and massaged my scalp.'):
+            self.assertIn('Invented personal usage',' '.join(writer.claim_issues(line,brief)))
+        self.assertIn('Unsupported clean-rinsing',' '.join(writer.claim_issues('It rinsed clean.',brief)))
+        self.assertIn('Unsupported comparative formula',' '.join(writer.claim_issues('Richer than those watered-down drugstore formulas.',brief)))
+        genuine=dict(brief,creator_experience='I tried it and it rinsed clean.')
+        self.assertEqual(writer.claim_issues('I squeezed some into my palm. It rinsed clean.',genuine),[])
+
     def test_duration_normalization_and_invalid_values(self):
         for kind,seconds in [('short',30),('mid',60),('long',600)]:
             b=writer.brief_values(dict(topic='Test',facts='Verified',content_duration=kind))

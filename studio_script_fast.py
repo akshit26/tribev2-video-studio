@@ -13,6 +13,9 @@ def validate_configuration(brief):
     if not ready():raise ValueError('Set a NVIDIA API credential on the server for fast writing.')
 def voice_edit(token,result,request):return result,None
 def complete_stage(token,model,system,prompt,tokens,temperature,preview,label):
+    if label in {'Research mechanisms', 'Research format repair'}:
+        return chat_completion(token, model, system, prompt, tokens, temperature, preview,
+                               enable_thinking=False, stream=False)
     return chat_completion(token,model,system,prompt,tokens,temperature,preview,
                            reasoning_effort=draft_reasoning_effort(tokens,label))
 def run_fast_writer(output,request,progress):

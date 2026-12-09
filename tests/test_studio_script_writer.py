@@ -166,7 +166,7 @@ class WriterTests(unittest.TestCase):
         self.assertEqual(writer.export_text(result),' '.join(s['spoken'] for s in raw['scenes']))
         hook={'angle':'The blank page','spoken':'Why is page one the hardest?','payoff':'The next thought matters.'}
         def complete(prompt,tokens,label):
-            return {'issues':[]} if label.startswith('Hook critique') else {'hooks':[hook]*5}
+            return {'issues':[]} if label.startswith('Hook critique') else {'hooks':[hook]*4}
         self.assertEqual(writer.write_hooks(brief(),complete)[0]['spoken'],hook['spoken'])
 
     def test_hook_word_limit_does_not_apply_to_script_paragraphs(self):
@@ -259,7 +259,7 @@ class WriterTests(unittest.TestCase):
         prompts=[]
         def complete(prompt,tokens,label):
             prompts.append(prompt)
-            return {'issues':[]} if label.startswith('Hook critique') else {'hooks':[hook]*5}
+            return {'issues':[]} if label.startswith('Hook critique') else {'hooks':[hook]*4}
         self.assertEqual(writer.write_hooks(b,complete)[0]['spoken'],hook['spoken'])
         self.assertIn('UGC:',prompts[0])
         self.assertIn('storytime',prompts[0])
@@ -352,7 +352,7 @@ class WriterTests(unittest.TestCase):
         def complete(prompt,tokens,label):
             calls.append((prompt,label))
             if label.startswith('Hook critique'):return {'issues':[]}
-            if label=='Hook options 1':return {'hooks':[hook,long,hook,hook,hook]}
+            if label=='Hook options 1':return {'hooks':[hook,long,dict(hook,spoken='Keep one thought in sight.'),dict(hook,spoken='Catch the idea before it disappears.')]}
             self.assertEqual(saved[-1]['review_status'],'needs_review')
             self.assertEqual(saved[-1]['issues'][0]['index'],2)
             return {'replacements':[dict(hook,index=2,spoken='Why is the first page so intimidating?')]}
@@ -366,11 +366,11 @@ class WriterTests(unittest.TestCase):
         hook={'angle':'demo','spoken':' '.join(['word']*19),'visual':'Open notebook.','overlay':'One idea','payoff':'Write an idea.'}
         saved=[]
         def complete(prompt,tokens,label):
-            return {'issues':[]} if label.startswith('Hook critique') else {'hooks':[hook]*5}
+            return {'issues':[]} if label.startswith('Hook critique') else {'hooks':[hook]*4}
         result=writer.write_hooks(brief(),complete,lambda r:saved.append(copy.deepcopy(r)))
         self.assertEqual(result[0]['spoken'],hook['spoken'])
         self.assertEqual(saved[-1]['review_status'],'needs_review')
-        self.assertEqual(len(saved[-1]['issues']),5)
+        self.assertEqual(len(saved[-1]['issues']),4)
         self.assertIn('19 words',saved[-1]['issues'][0]['reason'])
 
     def test_failed_hook_rewrite_preserves_previous_set_and_issues(self):
@@ -378,11 +378,11 @@ class WriterTests(unittest.TestCase):
         saved=[]
         def complete(prompt,tokens,label):
             if label.startswith('Hook critique'):return {'issues':[]}
-            return {'hooks':[hook]*5} if label=='Hook options 1' else {'replacements':[]}
+            return {'hooks':[hook]*4} if label=='Hook options 1' else {'replacements':[]}
         result=writer.write_hooks(brief(),complete,lambda r:saved.append(copy.deepcopy(r)))
-        self.assertEqual(len(result),5)
+        self.assertEqual(len(result),4)
         self.assertEqual(saved[-1]['review_status'],'needs_review')
-        self.assertEqual(len(saved[-1]['issues']),5)
+        self.assertEqual(len(saved[-1]['issues']),4)
         self.assertIn('rewrite could not finish',saved[-1]['warning'])
 
     def test_hook_word_limit_boundary_and_language(self):
@@ -395,17 +395,17 @@ class WriterTests(unittest.TestCase):
     def test_hook_repairs_invented_testimonial(self):
         hook={'angle':'demo','spoken':'Open a blank page.','visual':'Open notebook.','overlay':'One idea','payoff':'Write down an idea.'}
         bad=copy.deepcopy(hook);bad['spoken']='I once lost my best idea.'
-        replies=iter([{'hooks':[bad]*5},{'hooks':[hook]*5}])
+        replies=iter([{'hooks':[bad]*4},{'hooks':[hook,dict(hook,spoken='Keep one thought in sight.'),dict(hook,spoken='Catch the idea before it disappears.'),dict(hook,spoken='Give that thought a home.')]}])
         result=writer.write_hooks(brief(),lambda prompt,tokens,label:{'issues':[]} if label.startswith('Hook critique') else next(replies))
         self.assertEqual(result[0]['spoken'],hook['spoken'])
 
     def test_hook_critique_drives_rewrite(self):
         hook={'angle':'demo','spoken':'Open a blank page.','visual':'Open notebook.','overlay':'One idea','payoff':'Write an idea.'}
-        replies=iter([{'hooks':[hook]*5},{'issues':[{'index':1,'reason':'Payoff does not resolve premise.'}]},
-                      {'hooks':[hook]*5},{'issues':[]}])
+        replies=iter([{'hooks':[hook]*4},{'issues':[{'index':1,'reason':'Payoff does not resolve premise.'}]},
+                      {'hooks':[hook]*4},{'issues':[]}])
         prompts=[]
         def complete(prompt,*args):prompts.append(prompt);return next(replies)
-        self.assertEqual(len(writer.write_hooks(brief(),complete)),5)
+        self.assertEqual(len(writer.write_hooks(brief(),complete)),4)
         self.assertIn('Payoff does not resolve premise.',prompts[2])
 
     def test_long_valid_critique_does_not_trigger_repair(self):
@@ -421,9 +421,9 @@ class WriterTests(unittest.TestCase):
         saved=[]
         def complete(prompt,tokens,label):
             if label.startswith('Hook critique'):return {'issues':[{'index':1,'reason':''}]}
-            return {'hooks':[hook]*5}
+            return {'hooks':[hook]*4}
         result=writer.write_hooks(brief(),complete,lambda r:saved.append(copy.deepcopy(r)))
-        self.assertEqual(len(result),5)
+        self.assertEqual(len(result),4)
         self.assertEqual(saved[0]['review_status'],'pending')
         self.assertEqual(saved[-1]['review_status'],'unavailable')
         self.assertTrue(saved[-1]['warning'])
@@ -434,9 +434,9 @@ class WriterTests(unittest.TestCase):
         saved=[]
         def complete(prompt,tokens,label):
             if label.startswith('Hook critique'):raise HostedWriterError('Gemma timed out')
-            return {'hooks':[hook]*5}
+            return {'hooks':[hook]*4}
         result=writer.write_hooks(brief(),complete,lambda row:saved.append(copy.deepcopy(row)))
-        self.assertEqual(len(result),5)
+        self.assertEqual(len(result),4)
         self.assertEqual(saved[-1]['review_status'],'unavailable')
         self.assertIn('Gemma timed out',saved[-1]['review_error'])
 
@@ -445,7 +445,7 @@ class WriterTests(unittest.TestCase):
         saved=[]
         def complete(prompt,tokens,label):
             if label.startswith('Hook critique'):return {'issues':[{'index':2,'reason':'Needs proof.'*100}]}
-            return {'hooks':[hook]*5}
+            return {'hooks':[hook]*4}
         writer.write_hooks(brief(),complete,lambda r:saved.append(copy.deepcopy(r)))
         self.assertEqual(saved[-1]['review_status'],'needs_review')
         self.assertEqual(saved[-1]['issues'][0]['index'],2)
@@ -482,7 +482,8 @@ class WriterTests(unittest.TestCase):
     def test_hook_rewrite_changes_only_flagged_option(self):
         hook={'angle':'demo','spoken':'Open a blank page.','visual':'Open notebook.','overlay':'One idea','payoff':'Write an idea.'}
         replacement=dict(hook,index=2,spoken='Try a new opening.')
-        replies=iter([{'hooks':[hook]*5},{'issues':[{'index':2,'reason':'Improve this opening.'}]},
+        originals=[hook,dict(hook,spoken='Give that thought a home.'),dict(hook,spoken='Keep one thought in sight.'),dict(hook,spoken='Catch the idea before it disappears.')]
+        replies=iter([{'hooks':originals},{'issues':[{'index':2,'reason':'Improve this opening.'}]},
                       {'replacements':[replacement]},{'issues':[]}])
         budgets=[]
         def complete(prompt,tokens,label):budgets.append(tokens);return next(replies)
@@ -494,7 +495,7 @@ class WriterTests(unittest.TestCase):
     def test_creative_routes_are_distinct_and_vary_by_seed(self):
         b=brief();b['generation_seed']=100
         routes=writer.creative_routes(b)
-        self.assertEqual(len({r['id'] for r in routes}),5)
+        self.assertEqual(len({r['id'] for r in routes}),4)
         self.assertTrue({'rant','curiosity'}.issubset({r['id'] for r in routes}))
         self.assertEqual(routes,writer.creative_routes(b))
         b['generation_seed']=101
@@ -503,7 +504,7 @@ class WriterTests(unittest.TestCase):
     def test_staged_character_can_speak_without_fake_testimonial(self):
         hook={'angle':'Flake landlord','spoken':'I keep charging rent on this scalp.','visual':'Staged sketch: actor playing a dandruff flake presents an invoice.','overlay':'Rent due','payoff':'Reveal the product as the next scene.'}
         def complete(prompt,tokens,label):
-            return {'issues':[]} if label.startswith('Hook critique') else {'hooks':[hook]*5}
+            return {'issues':[]} if label.startswith('Hook critique') else {'hooks':[hook]*4}
         result=writer.write_hooks(brief(),complete)
         self.assertEqual(result[0]['spoken'],hook['spoken'])
         self.assertIn('creative_route',result[0])
@@ -512,7 +513,7 @@ class WriterTests(unittest.TestCase):
         hook={'angle':'Courtroom sketch','spoken':'Judge: Why are you still here? Flake: I have a lease on this scalp.',
               'visual':'Staged sketch: two actors play judge and a flake.','overlay':'Scalp court','payoff':'The case leads into the product introduction.'}
         def complete(prompt,tokens,label):
-            return {'issues':[]} if label.startswith('Hook critique') else {'hooks':[hook]*5}
+            return {'issues':[]} if label.startswith('Hook critique') else {'hooks':[hook]*4}
         self.assertEqual(writer.write_hooks(brief(),complete)[0]['spoken'],hook['spoken'])
 
     def test_fictional_countdown_is_not_application_timing(self):
@@ -703,7 +704,7 @@ class WriterAPITests(unittest.TestCase):
     def test_worker_completion_and_guard_failure_release_slot(self):
         for success in (True,False):
             with patch.object(server._executor,'submit') as submit:
-                response=self.client.post('/api/scripts',json={'brief':brief(),'mode':'script'})
+                response=self.client.post('/api/scripts',json={'brief':dict(brief(),writer_backend='local'),'mode':'script'})
                 self.assertEqual(response.status_code,202)
             args=submit.call_args.args
             with patch('studio_pipeline.stage_pause'), patch('studio_pipeline._run_worker',return_value=(success,3300,'GPU guard stopped the worker')):

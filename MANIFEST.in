@@ -1,0 +1,2 @@
+include SCRIPT_PERSONAS.md script_personas.json script_examples.json script_library.json
+recursive-include web *.html *.css *.js

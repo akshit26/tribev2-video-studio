@@ -4,6 +4,7 @@ $studioRoot = $PSScriptRoot
 $studioPython = Join-Path $studioRoot '.venv\Scripts\python.exe'
 $studioLogs = Join-Path $studioRoot 'results\studio'
 $studioUrl = 'http://127.0.0.1:8765'
+$studioPage = "$studioUrl/writer"
 $studioScript = Join-Path $studioRoot 'studio_server.py'
 if ($Stop) {
     # Verify the executable and absolute script path; never trust a stale PID.
@@ -26,8 +27,8 @@ if (-not (Test-Path -LiteralPath $studioPython)) {
 }
 try {
     $studioHealth = Invoke-RestMethod -Uri "$studioUrl/api/system" -TimeoutSec 3
-    if ($studioHealth.profiles[0].id -eq 'compact') {
-        if (-not $NoBrowser) { Start-Process $studioUrl }
+    if ($studioHealth.review_backend -eq 'nvidia' -or $studioHealth.profiles[0].id -eq 'compact') {
+        if (-not $NoBrowser) { Start-Process $studioPage }
         exit 0
     }
 } catch { }
@@ -46,8 +47,8 @@ for ($studioAttempt = 0; $studioAttempt -lt 30; $studioAttempt++) {
     if ($studioProcess.HasExited) { throw 'Studio exited. See results\studio\server_stderr.log.' }
     try {
         $studioHealth = Invoke-RestMethod -Uri "$studioUrl/api/system" -TimeoutSec 2
-        if ($studioHealth.profiles[0].id -eq 'compact') {
-            if (-not $NoBrowser) { Start-Process $studioUrl }
+        if ($studioHealth.review_backend -eq 'nvidia' -or $studioHealth.profiles[0].id -eq 'compact') {
+            if (-not $NoBrowser) { Start-Process $studioPage }
             exit 0
         }
     } catch { }

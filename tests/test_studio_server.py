@@ -50,6 +50,15 @@ class StudioServerTests(unittest.TestCase):
             time.sleep(0.01)
         self.fail("Worker did not finish in five seconds")
 
+    def test_hosted_upload_with_only_cognitive_key(self):
+        def cognitive_only(name="NVIDIA_API_KEY"):
+            return "test" if name == "COGNITIVE_API_KEY" else ""
+
+        with patch("studio_script_nvidia.nvidia_token", side_effect=cognitive_only), patch.object(server, "_submit_job"):
+            self.assertEqual(self.upload(vision="false").status_code, 422)
+            self.assertEqual(self.upload(budget_mb="4096").status_code, 422)
+            self.assertEqual(self.upload().status_code, 202)
+
     def test_complete_report_downloads_and_private_input(self):
         def analyze(video, output, budget_mb, vision, progress):
             self.assertEqual(video.read_bytes(), b"test video")

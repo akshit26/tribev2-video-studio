@@ -1,6 +1,7 @@
 """Research runs remotely in its own single-job slot, independent of the GPU."""
 import json
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from typing import Annotated
@@ -18,26 +19,39 @@ def install(server):
             raise HTTPException(404,'Topic research not found.')
         return server.RESULTS_DIR/'_research'/research_id
 
+    def read_json(path):
+        # Windows can briefly deny reads while a writer or scanner holds the file.
+        for attempt in range(5):
+            try:return json.loads(path.read_text(encoding='utf-8'))
+            except PermissionError:
+                if attempt==4:raise
+                time.sleep(.02)
+
     def read(research_id):
         path=directory(research_id)
         try:
-            state=json.loads((path/'state.json').read_text(encoding='utf-8'))
+            state=read_json(path/'state.json')
         except (OSError,ValueError):
             raise HTTPException(404,'Topic research not found.') from None
+        if (not isinstance(state,dict) or state.get('id')!=research_id or not isinstance(state.get('brief'),dict)
+                or state.get('status') not in {'queued','running','completed','failed'} or not isinstance(state.get('stage'),str)):
+            raise HTTPException(404,'Saved topic research metadata is damaged. Start new research for this brief.')
         with lock:
             if state['status'] in {'queued','running'} and active!=research_id:
                 state.update(status='failed',error='Research interrupted by server restart. Saved sources remain available.')
         for name,key in [('result.json','result'),('sources.json','source_snapshot')]:
-            try:state[key]=json.loads((path/name).read_text(encoding='utf-8'))
+            try:
+                data=read_json(path/name)
+                if isinstance(data,dict):state[key]=data
             except (OSError,ValueError):pass
         return state
 
     def run(research_id,brief):
         nonlocal active
         from studio_pipeline import _write_json
-        from studio_script_research import research
+        from studio_script_research import research,analysis_details
         path=directory(research_id)
-        state={'id':research_id,'brief':brief,'status':'running','stage':'Starting Muse research'}
+        state={'id':research_id,'brief':brief,'status':'running','stage':'Starting '+analysis_details(brief)['name']+' research'}
         def progress(stage):
             state['stage']=stage
             _write_json(path/'state.json',state)
@@ -65,9 +79,21 @@ def install(server):
     def config():
         from studio_script_nvidia import nvidia_token
         from studio_script_research import MODEL
+        from studio_script_groq import MODEL as GROQ_MODEL,ready as groq_ready
+        from studio_script_mistral import MODEL as MISTRAL_MODEL,ready as mistral_ready
+        from studio_video_learning import MIN_VIEWS
+        muse_configured=bool(nvidia_token('MUSE_API_KEY') or nvidia_token())
+        from studio_script_openai import ready as openai_ready
+        from studio_script_fast import ready as fast_ready, MODEL as fast_model
+        fast_configured = fast_ready()
+        openai_configured = openai_ready()
+        groq_configured=groq_ready()
+        mistral_configured=mistral_ready()
         with lock:
-            return {'model':MODEL,'configured':bool(nvidia_token('MUSE_API_KEY') or nvidia_token()),'active_id':active,
-                'method':'Actual video transcription -> Muse mechanisms with book references. Priority: YouTube Shorts, TikTok, Instagram. No template training.'}
+            return {'model':fast_model,'default_backend':'fast','muse_model':MODEL,'fast_configured':fast_configured,'groq_model':GROQ_MODEL,'mistral_model':MISTRAL_MODEL,'configured':fast_configured or openai_configured or muse_configured or groq_configured or mistral_configured,
+                'openai_configured':openai_configured,'muse_configured':muse_configured,'groq_configured':groq_configured,'mistral_configured':mistral_configured,'active_id':active,
+                'min_views':MIN_VIEWS,'verified_public_views_required':True,
+                'method':'Public videos with at least 100,000 observed views -> actual speech transcription -> selected research model for source-linked mechanisms. Highest observed views first; no unverified fallback.'}
 
     @app.post('/api/scripts/research/uploads',status_code=201)
     async def upload(video: Annotated[UploadFile,File()]):
@@ -92,7 +118,7 @@ def install(server):
                 fps=capture.get(cv2.CAP_PROP_FPS);frames=capture.get(cv2.CAP_PROP_FRAME_COUNT)
                 duration=frames/fps if fps>0 else 0
             finally:capture.release()
-            if not math.isfinite(duration) or not 5<=duration<=180:raise HTTPException(422,'Use a decodable 5–180 second reference clip.')
+            if not math.isfinite(duration) or not 5<=duration<=180:raise HTTPException(422,'Use a decodable 5-180 second reference clip.')
             _write_json(path/'metadata.json',{'file':target.name,'title':Path(video.filename or 'Reference').stem[:180],
                 'duration':duration,'metrics_observed_at':None,'metrics_status':'Uploaded reference; public virality not verified.'})
             return {'id':uid,'duration':duration,'title':Path(video.filename or 'Reference').stem[:180]}
@@ -108,7 +134,7 @@ def install(server):
             try:
                 state=read(path.parent.name)
                 rows.append({k:state[k] for k in ('id','brief','status','stage')})
-            except HTTPException:pass
+            except (HTTPException,OSError,ValueError,KeyError):pass
         return rows
 
     @app.post('/api/scripts/research',status_code=202)
@@ -119,8 +145,22 @@ def install(server):
         from studio_pipeline import _write_json
         try:brief=values(raw)
         except (ValueError,TypeError,UnicodeError) as exc:raise HTTPException(422,str(exc)) from None
-        if not (nvidia_token('MUSE_API_KEY') or nvidia_token()):
-            raise HTTPException(422,'Set MUSE_API_KEY on the server to research topics.')
+        if brief['analysis_backend'] == 'fast':
+            from studio_script_fast import ready as fast_ready
+            if not fast_ready():
+                raise HTTPException(422, 'Set NVIDIA_API_KEY on the server to use Nemotron research.')
+        elif brief['analysis_backend']=='mistral':
+            from studio_script_mistral import ready as mistral_ready
+            if not mistral_ready():raise HTTPException(422,'Set MISTRAL_API_KEY on the server to use Mistral research.')
+        elif brief['analysis_backend'] == 'openai':
+            from studio_script_openai import ready
+            if not ready():
+                raise HTTPException(422, 'Set OPENAI_API_KEY on the server to use OpenAI research.')
+        elif brief['analysis_backend']=='groq':
+            from studio_script_groq import ready as groq_ready
+            if not groq_ready():raise HTTPException(422,'Set GROQ_API_KEY on the server to use Groq research.')
+        elif not (nvidia_token('MUSE_API_KEY') or nvidia_token()):
+            raise HTTPException(422,'Set MUSE_API_KEY on the server to use Muse research.')
         for uid in brief.get('upload_ids',[]):
             if not (server.RESULTS_DIR/'_research_uploads'/uid/'metadata.json').is_file():raise HTTPException(422,'An uploaded reference clip is missing.')
         with lock:

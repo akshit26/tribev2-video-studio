@@ -126,13 +126,13 @@ def _load_job(job_id: str) -> dict[str, Any]:
 def _process_job(job_id: str, video: Path, budget_mb: int, vision: bool, resume: bool = False) -> None:
     global _active_job
     try:
-        _update_job(job_id, status="running", progress=1, stage="Starting analysis", budget_mb=budget_mb)
+        _update_job(job_id, status="running", progress=1, stage="Starting analysis", budget_mb=budget_mb, vision=vision)
 
         def progress(percent: int, stage: str) -> None:
             _update_job(job_id, progress=max(1, min(99, int(percent))), stage=str(stage))
 
         analyze = resume_analysis if resume else run_analysis
-        report = analyze(video=video, output=_job_dir(job_id), budget_mb=0, vision=True, progress=progress)
+        report = analyze(video=video, output=_job_dir(job_id), budget_mb=budget_mb, vision=vision, progress=progress)
         info_path = _job_dir(job_id) / "upload_info.json"
         info = json.loads(info_path.read_text(encoding="utf-8")) if info_path.exists() else {}
         if info.get("purpose") == "reference" and info.get("brand_id"):
@@ -241,10 +241,12 @@ async def create_job(
     from studio_review import LANGUAGES
     from studio_brands import snapshot, outcome_values, read_brand
     from studio_script_nvidia import nvidia_token
-    if not (nvidia_token('GEMMA_API_KEY') or nvidia_token()):
+    if not (nvidia_token('COGNITIVE_API_KEY') or nvidia_token('GEMMA_API_KEY') or nvidia_token()):
         await video.close()
-        raise HTTPException(422, 'Set GEMMA_API_KEY or NVIDIA_API_KEY on the server.')
-    budget_mb = 0
+        raise HTTPException(422, 'Set COGNITIVE_API_KEY, GEMMA_API_KEY or NVIDIA_API_KEY on the server.')
+    if budget_mb != 0 or not vision:
+        await video.close()
+        raise HTTPException(422, "Hosted review requires visual analysis and uses no local GPU budget.")
     try:
         if purpose not in {"candidate", "reference"} or (purpose == "reference" and not brand_id):
             raise ValueError("Reference videos need a saved brand.")
@@ -338,7 +340,7 @@ def retry_job(job_id: str):
             raise HTTPException(409, "Only a failed analysis can be resumed, while Studio is idle.")
         _active_job = job_id
         _update_job(job_id, status="queued", stage="Resuming saved analysis", error=None)
-    _submit_job(job_id, video, get_system_info()["default_budget_mb"], bool(job.get("vision", True)), True)
+    _submit_job(job_id, video, 0, True, True)
     return _load_job(job_id)
 
 
@@ -387,7 +389,7 @@ def correct_transcript(job_id: str, changes: Annotated[dict, Body()]):
         _transcript_files(report["transcript"], directory)
         _active_job = job_id
         _update_job(job_id, status="queued", stage="Reviewing corrected transcript", error=None, progress=1)
-    _submit_job(job_id, video, get_system_info()["default_budget_mb"], bool(job.get("vision", True)), True)
+    _submit_job(job_id, video, 0, True, True)
     return _load_job(job_id)
 
 

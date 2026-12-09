@@ -23,6 +23,10 @@ class HostedWriterError(RuntimeError):
     """Transport/quota failures must not trigger paid automatic retries."""
 
 
+class OutputLimitError(ValueError):
+    """The provider truncated output; this is not a script-length violation."""
+
+
 def hf_token():
     token = os.environ.get("HF_TOKEN", "").strip()
     if token:
@@ -47,16 +51,32 @@ def configuration():
     team_ready=ready()
     from studio_script_fast import ready as fast_ready
     fast_configured=fast_ready()
-    return {"default_backend": "team" if team_ready else "fast" if fast_configured else "nvidia" if nvidia_ready else "local", "token_configured": bool(hf_token()),
+    from studio_script_groq import ready as groq_ready, MODEL as groq_model
+    from studio_script_openai import ready as openai_ready
+    groq_configured=groq_ready()
+    from studio_script_mistral import ready as mistral_ready, MODEL as mistral_model
+    mistral_configured=mistral_ready()
+    return {"default_backend": "fast" if fast_configured else "mistral" if mistral_configured else "groq" if groq_configured else "team" if team_ready else "nvidia" if nvidia_ready else "local", "token_configured": bool(hf_token()),
             "team_configured":team_ready,"fast_configured":fast_configured,
+            "openai_configured":openai_ready(), "groq_configured":groq_configured,"groq_model":groq_model,
+            "mistral_configured":mistral_configured,"mistral_model":mistral_model,
             "nvidia_token_configured": nvidia_ready, "nvidia_model": MODEL,
             "models": [{"id": key, "name": name} for key, name in MODELS.items()],
             "local_models": local_configuration(),
-            "pricing_note": "HF hosted inference uses account credits and is not unlimited free. Local generation stays free. Hosted calls require explicit credit-use opt-in.",
+            "pricing_note": "HF hosted inference uses account credits and requires explicit credit-use opt-in. Groq offers a free plan with account quotas. Local generation stays free.",
             "pricing_url": "https://huggingface.co/docs/inference-providers/pricing"}
 
 
 def validate_configuration(brief):
+    if brief.get('writer_backend') == 'openai':
+        from studio_script_openai import validate_configuration as validate_openai
+        return validate_openai(brief)
+    if brief.get('writer_backend')=='mistral':
+        from studio_script_mistral import validate_configuration as validate_mistral
+        return validate_mistral(brief)
+    if brief.get('writer_backend')=='groq':
+        from studio_script_groq import validate_configuration as validate_groq
+        return validate_groq(brief)
     if brief.get('writer_backend')=='fast':
         from studio_script_fast import validate_configuration as validate_fast
         return validate_fast(brief)
@@ -115,7 +135,7 @@ def chat_completion(token, model, system, prompt, max_tokens, temperature):
 def run_hf_writer(output, request, progress, provider=None):
     from studio_pipeline import _write_json
     from studio_review_cache import CompletionCache
-    from studio_script_writer import SYSTEM, WRITER_VERSION, library, run_writer, system_prompt
+    from studio_script_writer import SYSTEM, WRITER_VERSION, library, run_writer, system_prompt, stage_system_prompt
     from studio_script_examples import catalog
     from studio_evaluation import CRITIC_SYSTEM
     from studio_editor import EDITOR_SYSTEM
@@ -123,7 +143,11 @@ def run_hf_writer(output, request, progress, provider=None):
     SYSTEM = system_prompt(brief)
     validate_configuration(brief)
     backend = brief.get('writer_backend','nvidia') if provider else "huggingface"
-    model, token = (provider.MODEL, provider.nvidia_token()) if provider else (brief["hf_model"], hf_token())
+    if provider:
+        model = provider.MODEL
+        token = provider.api_key() if hasattr(provider, "api_key") else provider.nvidia_token()
+    else:
+        model, token = brief["hf_model"], hf_token()
     effort_profile=provider.draft_reasoning_effort(2500,'Draft 1') if provider and hasattr(provider,'draft_reasoning_effort') else None
     signature = hashlib.sha256(json.dumps(["hosted-writer-v4", backend, model, getattr(provider, "PROFILE", None), effort_profile, SYSTEM, CRITIC_SYSTEM, EDITOR_SYSTEM, WRITER_VERSION, library(), catalog()], sort_keys=True).encode()).hexdigest()
     prefix = backend if provider else "hf"
@@ -158,13 +182,7 @@ def run_hf_writer(output, request, progress, provider=None):
         stats["calls_this_run"] += 1
         creative = label.startswith(("Hook options", "Draft", "Editor")) and "repair" not in label
         temperature = .85 if creative and label.startswith("Hook options") else .7 if creative else 0
-        stage_system=SYSTEM
-        if label.startswith('Internal critique'):
-            from studio_evaluation import CRITIC_SYSTEM
-            stage_system=CRITIC_SYSTEM
-        elif label.startswith('Editor'):
-            from studio_editor import EDITOR_SYSTEM
-            stage_system=EDITOR_SYSTEM
+        stage_system=stage_system_prompt(brief,label,request.get('selected_hook'))
         if provider:
             import time
             last_preview = 0

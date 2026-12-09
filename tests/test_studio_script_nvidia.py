@@ -76,11 +76,11 @@ class NvidiaTests(unittest.TestCase):
             (root/'.env').write_text('NVIDIA_API_KEY="nvapi-TESTFILE"\n')
             with patch.object(n, 'ROOT', root), patch.dict(os.environ, {'NVIDIA_API_KEY': ''}):
                 self.assertEqual(n.nvidia_token(), 'nvapi-TESTFILE')
-            with patch.object(n, 'ROOT', root), patch.dict(os.environ, {'NVIDIA_API_KEY': 'nvapi-TESTENV'}):
+            with patch.object(n, 'ROOT', root), patch.dict(os.environ, {'NVIDIA_API_KEY': 'nvapi-TESTENV'}), patch('studio_script_groq.ready',return_value=False), patch('studio_script_mistral.ready',return_value=False):
                 self.assertEqual(n.nvidia_token(), 'nvapi-TESTENV')
                 config = hf.configuration()
                 self.assertTrue(config['nvidia_token_configured'])
-                self.assertEqual(config['default_backend'], 'team' if config['team_configured'] else 'fast')
+                self.assertEqual(config['default_backend'], 'fast')
                 self.assertNotIn('nvapi-TEST', json.dumps(config))
 
     def test_backend_validation_and_missing_key(self):
